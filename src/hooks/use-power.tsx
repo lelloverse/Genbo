@@ -1,4 +1,6 @@
-import { createContext, ReactNode, useCallback, useContext, useState } from 'react';
+import { createContext, ReactNode, useCallback, useContext } from 'react';
+
+import { useDevice } from '@/hooks/use-chamber';
 
 type PowerContextValue = {
   on: boolean;
@@ -7,9 +9,12 @@ type PowerContextValue = {
 
 const PowerContext = createContext<PowerContextValue | null>(null);
 
+// The FAB is the chamber's master switch: it maps onto the firmware modes
+// AUTO (running) and OFF, so the phone and the hardware never disagree.
 export function PowerProvider({ children }: { children: ReactNode }) {
-  const [on, setOn] = useState(true);
-  const togglePower = useCallback(() => setOn((v) => !v), []);
+  const { status, setMode } = useDevice();
+  const on = status?.mode !== 'off';
+  const togglePower = useCallback(() => setMode(on ? 'off' : 'auto'), [on, setMode]);
 
   return <PowerContext.Provider value={{ on, togglePower }}>{children}</PowerContext.Provider>;
 }

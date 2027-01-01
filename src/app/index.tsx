@@ -1,7 +1,7 @@
 import { MaterialCommunityIcons } from '@expo/vector-icons';
 import { LinearGradient } from 'expo-linear-gradient';
 import { StatusBar } from 'expo-status-bar';
-import { ComponentProps, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ComponentProps, useCallback, useEffect, useMemo, useRef } from 'react';
 import {
   AccessibilityInfo,
   Animated,
@@ -29,10 +29,11 @@ import Svg, {
   Stop,
 } from 'react-native-svg';
 
+import { useDevice, usePresetCards, useSetpoint } from '@/hooks/use-chamber';
 import { usePower } from '@/hooks/use-power';
+import type { ChamberMode } from '@/lib/chamber-socket';
 
 type IconName = ComponentProps<typeof MaterialCommunityIcons>['name'];
-type Mode = 'cold' | 'fan' | 'dry';
 
 const MIN = 10;
 const MAX = 30;
@@ -42,22 +43,16 @@ const SWEEP = END_ANGLE - START_ANGLE;
 
 const BLUE = ['#4f9dff', '#86e6ff'] as const;
 
-const MODES: { key: Mode; label: string; icon: IconName }[] = [
-  { key: 'cold', label: 'COLD', icon: 'snowflake' },
-  { key: 'fan', label: 'FAN', icon: 'waves' },
-  { key: 'dry', label: 'DRY', icon: 'water-outline' },
+// Maps 1:1 onto the firmware's mode:auto|cool|heat|off commands.
+const MODES: { key: ChamberMode; label: string; icon: IconName }[] = [
+  { key: 'auto', label: 'AUTO', icon: 'autorenew' },
+  { key: 'cool', label: 'COOL', icon: 'snowflake' },
+  { key: 'heat', label: 'HEAT', icon: 'fire' },
+  { key: 'off', label: 'OFF', icon: 'power' },
 ];
 
-const PRESETS = [
-  { id: 'salad', emoji: '🥗', name: 'Salad', note: 'Active batch setpoint', temp: 10, humidity: 92 },
-  { id: 'potato', emoji: '🥔', name: 'Potato', note: 'Active batch setpoint', temp: 13, humidity: 88 },
-  { id: 'carrot', emoji: '🥕', name: 'Carrot', note: 'High-humidity cold storage', temp: 18, humidity: 64 },
-  { id: 'tomato', emoji: '🍅', name: 'Tomato', note: 'Ripening hold', temp: 12, humidity: 90 },
-  { id: 'banana', emoji: '🍌', name: 'Banana', note: 'Controlled ripening', temp: 14, humidity: 90 },
-  { id: 'cucumber', emoji: '🥒', name: 'Cucumber', note: 'High-humidity cold storage', temp: 11, humidity: 95 },
-  { id: 'avocado', emoji: '🥑', name: 'Avocado', note: 'Active batch setpoint', temp: 12, humidity: 85 },
-  { id: 'mango', emoji: '🥭', name: 'Mango', note: 'Active batch setpoint', temp: 13, humidity: 88 },
-];
+const fmt = (v: number | null | undefined, unit: string) =>
+  v === null || v === undefined ? '--' : `${Math.round(v)}${unit}`;
 
 const SLIDE_FROM = 120; // how far right (px) a preset card starts before sliding in
 const STAGGER = 110; // ms between cards that enter in the same scroll
@@ -215,20 +210,23 @@ export default function HomeScreen() {
   const insets = useSafeAreaInsets();
   const w = Math.min(width, 480);
 
-  const [temp, setTemp] = useState(24);
-  const [mode, setMode] = useState<Mode>('cold');
   const { on } = usePower();
-  const [preset, setPreset] = useState<string | null>(null);
+  const { status, connected, setMode, openDoor, closeDoor, acknowledge } = useDevice();
+  const { temp, change } = useSetpoint();
+  const { presets, activeId, select } = usePresetCards(change);
 
-  const handleTemp = useCallback((t: number) => {
-    setTemp(t);
-    setPreset(null);
-  }, []);
+  const alertText = status?.fault
+    ? 'Sensor fault — the Peltier is off'
+    : status?.over
+      ? 'Over the hard limit — everything is off'
+      : status?.under
+        ? 'Below the hard limit'
+        : null;
 
   const barHeight = 72 + insets.bottom;
 
   // ── Scroll-triggered entrance for the preset cards ──────────────────────
-  const progress = useRef(PRESETS.map(() => new Animated.Value(0))).current;
+  const progress = useRef(presets.map(() => new Animated.Value(0))).current;
   const revealed = useRef(new Set<number>()).current;
   const cardY = useRef<number[]>([]).current; // each card's y inside the list
   const listY = useRef(0); // the list's y inside the scroll content
@@ -242,7 +240,7 @@ export default function HomeScreen() {
     // "in view" once its top clears the bar.
     const limit = scrollY.current + viewportH.current - barHeight - 12;
     let order = 0; // position within this batch -> staggered delay
-    PRESETS.forEach((_, i) => {
+    presets.forEach((_, i) => {
       const y = cardY[i];
       if (revealed.has(i) || y === undefined || listY.current + y > limit) return;
       revealed.add(i);
@@ -259,7 +257,7 @@ export default function HomeScreen() {
       }).start();
       order += 1;
     });
-  }, [barHeight, progress, revealed, cardY]);
+  }, [barHeight, presets, progress, revealed, cardY]);
 
   useEffect(() => {
     AccessibilityInfo.isReduceMotionEnabled().then((v) => {
@@ -300,11 +298,14 @@ export default function HomeScreen() {
         {/* Temperature card */}
         <View style={{ width: w, alignSelf: 'center', paddingHorizontal: 16 }}>
           <View style={styles.dialCard}>
-            <Dial w={w - 32} temp={temp} on={on} onChange={handleTemp} />
+            <Dial w={w - 32} temp={temp} on={on && connected} onChange={change} />
             <Text style={styles.statusTitle}>Current Status</Text>
+            <Text style={styles.statusNote} numberOfLines={1}>
+              {status?.doing ?? 'Waiting for the chamber…'}
+            </Text>
             <View style={styles.statRow}>
-              <Stat icon="thermometer" value="20°" label="Temp" />
-              <Stat icon="water" value="23%" label="Humidity" />
+              <Stat icon="thermometer" value={fmt(status?.T, '°')} label="Temp" />
+              <Stat icon="water" value={fmt(status?.RH, '%')} label="Humidity" />
             </View>
           </View>
         </View>
@@ -312,7 +313,7 @@ export default function HomeScreen() {
         {/* Modes */}
         <View style={styles.modes}>
           {MODES.map((m) => {
-            const active = m.key === mode;
+            const active = m.key === status?.mode;
             const inner = (
               <>
                 <View style={[styles.modeIcon, active && { backgroundColor: '#fff' }]}>
@@ -335,6 +336,44 @@ export default function HomeScreen() {
           })}
         </View>
 
+        {/* Door: the servo is the only output the modes row cannot reach */}
+        <View style={styles.doorRow}>
+          <MaterialCommunityIcons
+            name={status?.door === 'open' ? 'door-open' : 'door-closed'}
+            size={20}
+            color="#1d2433"
+          />
+          <Text style={styles.doorLabel}>Lid {status?.door ?? '--'}</Text>
+          <View style={{ flex: 1 }} />
+          <Pressable
+            accessibilityRole="button"
+            style={styles.doorBtn}
+            onPress={openDoor}
+            disabled={!connected}
+          >
+            <Text style={styles.doorBtnText}>Open</Text>
+          </Pressable>
+          <Pressable
+            accessibilityRole="button"
+            style={[styles.doorBtn, styles.doorBtnGhost]}
+            onPress={closeDoor}
+            disabled={!connected}
+          >
+            <Text style={[styles.doorBtnText, styles.doorBtnGhostText]}>Close</Text>
+          </Pressable>
+        </View>
+
+        {/* Firmware alerts: sensor fault or a hard temperature limit */}
+        {alertText && (
+          <View style={styles.alert}>
+            <MaterialCommunityIcons name="alert-outline" size={20} color="#b42318" />
+            <Text style={styles.alertText}>{alertText}</Text>
+            <Pressable accessibilityRole="button" hitSlop={8} onPress={acknowledge}>
+              <Text style={styles.alertAction}>Acknowledge</Text>
+            </Pressable>
+          </View>
+        )}
+
         {/* Presets */}
         <Text style={styles.sectionTitle}>Product Preset</Text>
         <View
@@ -344,7 +383,7 @@ export default function HomeScreen() {
             reveal();
           }}
         >
-          {PRESETS.map((p, i) => (
+          {presets.map((p, i) => (
             <Animated.View
               key={p.id}
               onLayout={(e) => {
@@ -359,11 +398,8 @@ export default function HomeScreen() {
               }}
             >
             <Pressable
-              style={[styles.preset, preset === p.id && styles.presetOn]}
-              onPress={() => {
-                setPreset(p.id);
-                setTemp(p.temp);
-              }}
+              style={[styles.preset, activeId === p.id && styles.presetOn]}
+              onPress={() => select(p.id)}
             >
               <View style={styles.thumb}>
                 <Text style={{ fontSize: 30 }}>{p.emoji}</Text>
@@ -408,7 +444,8 @@ const styles = StyleSheet.create({
     shadowOffset: { width: 0, height: 6 },
     elevation: 3,
   },
-  statusTitle: { fontSize: 18, fontWeight: '600', color: '#111', paddingHorizontal: 16, marginBottom: 12 },
+  statusTitle: { fontSize: 18, fontWeight: '600', color: '#111', paddingHorizontal: 16, marginBottom: 4 },
+  statusNote: { fontSize: 13, color: '#6b6b75', paddingHorizontal: 16, marginBottom: 12 },
   statRow: { flexDirection: 'row', gap: 12, paddingHorizontal: 16 },
   stat: {
     flex: 1,
@@ -455,6 +492,34 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
   modeLabel: { fontSize: 15, fontWeight: '500', letterSpacing: 0.5, color: '#1d1d22' },
+
+  doorRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    marginTop: 22,
+    marginHorizontal: 24,
+  },
+  doorLabel: { fontSize: 14, color: '#1d2433', fontWeight: '500' },
+  doorBtn: { paddingVertical: 8, paddingHorizontal: 16, borderRadius: 14, backgroundColor: '#1d2433' },
+  doorBtnText: { color: '#fff', fontSize: 13, fontWeight: '600' },
+  doorBtnGhost: { backgroundColor: '#fff', borderWidth: 1, borderColor: '#d4d7de' },
+  doorBtnGhostText: { color: '#1d2433' },
+
+  alert: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    marginTop: 22,
+    marginHorizontal: 20,
+    padding: 14,
+    borderRadius: 20,
+    backgroundColor: '#fdecec',
+    borderWidth: 1,
+    borderColor: '#f6c9c9',
+  },
+  alertText: { flex: 1, fontSize: 13, color: '#7a1c1c' },
+  alertAction: { fontSize: 13, fontWeight: '700', color: '#b42318' },
 
   sectionTitle: { fontSize: 22, fontWeight: '500', color: '#111', paddingHorizontal: 24, marginTop: 26 },
   presets: { gap: 12, paddingHorizontal: 20, marginTop: 14 },
